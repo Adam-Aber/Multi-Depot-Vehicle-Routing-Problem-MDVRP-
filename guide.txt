@@ -1,0 +1,135 @@
+Here is a complete build plan for a Python solver that fits the Robin Logistics MWVRP constraints, incorporates insights from the balancing TSP and TSP-with-drone papers, and leverages modern VRP heuristics; it is structured so it can be handed directly to Claude Code to implement inside solver(env) within the provided environment and rules.[1][2][3][4][5]
+
+### Problem recap
+
+- The environment simulates Cairo’s directed road graph with ~332k nodes and Dijkstra-based shortest paths, multiple warehouses with limited inventory, vehicles with weight/volume capacity and max-distance costs, and multi-SKU orders that must be fully validated for connectivity, capacity, and business logic, with runtime capped at 30 minutes.[2]
+- Valid solutions must start/end each route at a vehicle’s home warehouse, respect directed edges only, ensure feasibility at each step, allow multi-warehouse pickup and multi-vehicle per order, and avoid any environment manipulation or caching techniques in the submitted file.[2]
+- Scoring emphasizes fulfillment first and then cost: Scenario Score = Your Scenario Cost + Benchmark Cost × (100 − Your Fulfillment %), so high fulfillment drastically reduces penalties before cost becomes the differentiator.[2]
+- Submissions must be a Python file exposing def solver(env):, with local testing allowed on five public scenarios and final ranking driven by private scenarios and dynamic leaderboard updates.[2]
+
+### What the papers add
+
+- Balancing TSP provides statistical fits for the marginal increase in TSP tour length when adding nodes, including power-law fits by geometry (e.g., square vs rectangle) and metric (Manhattan vs Euclidean), and multi-regression models under Poisson arrivals; these are usable as insertion-cost priors that penalize late additions to saturated tours in a constructive heuristic.[6][1]
+- The TSP with a Drone study proves strong NP-hardness even for the drone-routing subproblem and introduces a compact constraint programming model based on interval variables and synchronization constraints, illuminating how to express coupled activities with precedence/no-overlap—useful by analogy for sequencing multi-warehouse pickups and enforcing “meet” constraints when composing route segments.[3]
+- Together, these suggest a practical approach: build a constructive heuristic guided by marginal tour increase estimates, then improve with a neighborhood search that handles synchronization-like constraints for multi-warehouse pickup sequencing and strict capacity/feasibility checks.[1][3]
+
+### Additional solution strategies to leverage
+
+- Adaptive Large Neighborhood Search (ALNS) is a state-of-the-art metaheuristic for VRP variants, including drone and depot decisions; use destroy/repair operators (random, worst, related removal; greedy/regret-k insertion) with adaptive operator weights and simulated-annealing style acceptance to escape local minima under tight time limits.[4][7][5]
+- For workload fairness and route robustness, min–max mTSP formulations target minimizing the longest route and can be emulated by adding a small balancing term to the acceptance criterion or a focused “balance” operator that swaps nodes across routes to reduce max cost.[8][9]
+- Hybrid ALNS variants and operator rankings provide guidance on which destroy/repair operators tend to perform best across VRP families, which helps prioritize implementation within a 30-minute runtime cap.[7][4]
+
+### Objectives and constraints
+
+- Primary objective: maximize fulfillment to avoid the heavy penalty embedded in the scoring equation; secondary objective: minimize total operational cost while observing route feasibility and runtime.[2]
+- Hard constraints: start/end at home warehouse per vehicle, directed-edge connectivity, capacity at each step, inventory availability (possibly across multiple warehouses per order), one route per vehicle, and strict validation by the environment.[2]
+- Allowed actions: multi-warehouse pickups, multi-vehicle per order (if the environment semantics allow splitting by SKU or quantity while still “counting” fulfillment under their rules), and unloading to any warehouse as permitted.[2]
+
+### Model design to implement
+
+- Decision structure: assign each order’s SKUs to feasible pickup warehouses with enough on-hand inventory, possibly splitting SKUs across warehouses and vehicles to achieve full fulfillment, and embed those pickup legs into vehicle routes before delivery legs, observing capacity and directed connectivity.[2]
+- Route representation: sequence of nodes as (warehouse pickups interleaved with deliveries) with load and inventory transactions applied at each step, and legs validated via environment shortest paths to ensure directed connectivity and distance/cost accrual.[2]
+- Objective model: lexicographic or weighted objective where the first priority is achieving 100% fulfillment if feasible, otherwise maximizing the number of fully satisfied orders, followed by minimizing total travel cost; optionally include a small balancing term to reduce the longest route length.[9][2]
+
+### Heuristic blueprint
+
+- Step 0: Load scenario entities (warehouses with inventory per SKU, vehicles with capacity and home depot, orders with item lists and locations) and define a route validator that queries environment shortest paths for each leg without caching.[2]
+- Step 1: Feasible pickup candidates: for each order, build candidate warehouse sets that can collectively satisfy SKUs, preferring warehouses nearer to either the order or vehicle home and with sufficient stock; when no single warehouse suffices, allow a pickup chain that aggregates SKUs from two warehouses.[2]
+- Step 2: Initial assignment: greedily assign orders to vehicles by feasibility and proximity while tracking residual vehicle capacity and per-warehouse inventory, prioritizing orders with few feasible warehouse combinations to reduce future dead-ends.[2]
+- Step 3: Initial route construction: per vehicle, compose pickups then deliveries with directed connectivity via environment paths, using a nearest-feasible insertion heuristic weighted by a marginal tour-length increase proxy $$ \Delta L(n) \approx \alpha n^{-\beta} $$ calibrated to Manhattan or Euclidean geometry as in the balancing TSP fits, which down-weights adding nodes to saturated routes.[6][1]
+- Step 4: ALNS improvement loop: iteratively apply destroy operators (random removal, worst-cost removal, related removal by proximity/demand) and repair operators (greedy insertion by true incremental cost via shortest paths; regret-2/3 insertion) with adaptive operator weights and acceptance based on simulated annealing to escape local minima under a strict wall-clock budget.[5][7]
+- Step 5: Balancing operator: periodically run a min–max balancing pass that identifies the current longest route and attempts node swaps or relocations from that route to others if capacity and connectivity allow, accepting changes that reduce the max route length or improve fulfillment without degrading feasibility.[9]
+- Step 6: Inventory reconciliation: after every move, update warehouse stocks and reject any move that would overdraw inventory; when repairing an infeasible order, consider reassigning part of its SKUs to a second pickup warehouse leg if allowed.[2]
+- Step 7: Validation and finalize: ensure all routes start/end at the vehicle’s home warehouse, every leg uses valid directed paths, all capacity checks pass, and only route-level constructs allowed by the environment are returned to env for scoring within the time limit.[2]
+
+### Key formulas and acceptance logic
+
+- Marginal tour-length proxy from balancing TSP: use $$ \Delta L(n) = a \cdot n^{-b} $$ to discount insertions into longer routes, with a and b chosen consistent with reported fits for the applicable geometry/metric (e.g., square-Manhattan approx $$ y = 0.23 \cdot x^{-0.77} $$; use as a heuristic weight rather than an absolute distance).[1][6]
+- ALNS acceptance: accept improving moves; accept non-improving moves with probability $$ \exp\left(-\frac{\Delta}{T}\right) $$ where T cools over iterations; the move cost Δ combines a fulfillment penalty term and operational cost, e.g., $$ f = \lambda_{\text{miss}} \cdot \text{missed\_orders} + \text{travel\_cost} + \lambda_{\text{bal}} \cdot \max\_route\_cost $$.[5][9][2]
+- Repair priority: regret-k insertion with regret score $$ r = \sum_{j=2}^{k} (c_j - c_1) $$ prioritizes nodes that would become much worse if not inserted into their current best position.[7][5]
+
+### Claude Code implementation outline
+
+- File shape and entrypoint: implement a single file exposing def solver(env): and comment out any main on submission; do not import or initialize the environment inside solver, and do not implement caching techniques.[2]
+- Core modules and functions (Pythonic pseudocode):
+  - parse_scenario(env): fetch vehicles, warehouses, inventories, orders; return typed dicts.[2]
+  - find_candidate_pickups(order, warehouses): generate feasible pickup combinations meeting all SKUs with minimal legs.[2]
+  - dijkstra_path(u, v): call env’s pathfinder for a directed path and cost; never cache.[2]
+  - route_validator(route): verify start/end depot, capacity profile, inventory transactions, and directed connectivity for every leg.[2]
+  - constructive_initial(…): greedy assignment with nearest-feasible insertion weighted by $$ \Delta L(n) $$ proxy to reduce late-route bloat.[6][1]
+  - alns_optimize(…): operator registry, adaptive weights, SA acceptance, wall-clock guard to stop before 30 minutes.[7][5][2]
+  - balance_routes(…): min–max focused relocations/swaps to shorten the current longest route while preserving feasibility.[9]
+  - build_solution_payload(…): emit objects expected by env for route execution and scoring.[2]
+
+- Operator set to prioritize first:
+  - Destroy: random removal; worst removal by incremental cost; related removal by spatial proximity along environment path length.[5][7]
+  - Repair: greedy insertion by true incremental path cost; regret-2 and regret-3 insertion to hedge against shortsighted placements.[7][5]
+
+- Runtime budgeting:
+  - Reserve ~3–5 minutes for constructive initial and feasibility polishing; spend the remaining time in ALNS cycles with frequent validation and a hard stop at ~28 minutes to finalize and serialize.[2]
+
+### Testing and tuning
+
+- Validate locally on the five public scenarios provided by the organizers, monitor fulfillment first and then route costs, and verify all business rules including start/end depots, directed roads, and inventory updates are satisfied.[2]
+- Tune operator weights and SA cooling so the acceptance rate is moderate early and tight near the end; prioritize operators shown to be effective in ALNS reviews for VRP variants.[5][7]
+- Track max route length and include a periodic balancing phase to limit worst-case route blowups that may risk feasibility or timeout on pathfinding.[9][2]
+
+### Extensions inspired by the papers
+
+- Use the balancing TSP regression as a dynamic insertion penalty that increases when a route nears saturation, which empirically lowers the risk of infeasible late-stage insertions and spreads workload.[1][6]
+- Borrow synchronization patterns from the TSP-D CP formulation to enforce “pickup sequence windows” when an order’s SKUs require multiple warehouses, ensuring the delivery node is only inserted after all its pickups have been scheduled in the same route.[3]
+- For uncertainty or variable path times, a robustification pass like efficient-frontier scalarization can trade small cost increases for lower synchronization/feasibility risk, but only if the environment’s timing/cost variability is modeled.[10]
+
+### Small comparison table
+
+| Method | Where it shines | Notes |
+|---|---|---|
+| ALNS | Large VRP variants under tight runtime; flexible operators and SA acceptance | Strong results on VRP with drones and depot decisions; focus on the best destroy/repair operators and adaptive weights. [5][4][7] |
+| Min–max balancing | Reducing the longest route to improve robustness and feasibility | Implement as a periodic operator to relocate/swap nodes from the max-cost route. [9][8] |
+| Greedy + regret-k | Fast constructive baselines with decent quality | Use regret-2/3 with true incremental path costs, then hand to ALNS. [5][7] |
+
+### Submission checklist
+
+- Ensure the filename matches the convention TEAM_solver_N.py, exposes def solver(env):, avoids caching/memoization, and comments out any local main before submitting via the portal.[2]
+- Verify the solution passes all environment validations, completes well within 30 minutes, and maximizes fulfillment to minimize the benchmark-weighted penalty in the score.[2]
+
+[1](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/58717837/70cb754d-e6ed-4286-8552-9b8b9a42dafe/Thebalancingtravelingsalesmanproblem_Submission.pdf)
+[2](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/58717837/f794ed57-ecb6-4dc3-8ded-4dbe6f50971b/Hackathon-Document.docx)
+[3](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/58717837/d1bcef1e-17cf-495f-b722-2ebe2f0e3038/dp-cp19.pdf)
+[4](https://www.sciencedirect.com/science/article/abs/pii/S0305054822001307)
+[5](https://orbit.dtu.dk/files/197545733/An_Adaptive_Large_Neighborhood_Search_Metaheuristic_for_solving_the_Vehicle_Routing_Problem_with_Drones_1_.pdf)
+[6](https://link.springer.com/10.1007/s11750-020-00557-y)
+[7](https://www.sciencedirect.com/science/article/pii/S0377221724003928)
+[8](https://www.spiedigitallibrary.org/conference-proceedings-of-spie/12602/2668134/A-local-optimization-algorithm-based-on-eliminating-the-inclusion-and/10.1117/12.2668134.full)
+[9](https://arxiv.org/pdf/2307.07120.pdf)
+[10](https://onlinelibrary.wiley.com/doi/10.1111/itor.13154)
+[11](https://jeeemi.org/index.php/jeeemi/article/view/299)
+[12](https://www.semanticscholar.org/paper/60d3c3923c56d91d74e55c13d7db3570c43ac03e)
+[13](https://ieeexplore.ieee.org/document/9615156/)
+[14](https://www.nature.com/articles/s41598-025-08276-9)
+[15](https://www.researchsquare.com/article/rs-5700548/v1)
+[16](https://ijsrset.com/paper/6917.pdf)
+[17](https://arxiv.org/pdf/2103.00260.pdf)
+[18](https://www.rairo-ro.org/articles/ro/pdf/2021/06/ro210082.pdf)
+[19](http://arxiv.org/pdf/2409.09852.pdf)
+[20](https://arxiv.org/pdf/2403.05318.pdf)
+[21](http://arxiv.org/pdf/2405.18615.pdf)
+[22](http://thesai.org/Downloads/Volume11No7/Paper_68-Genetic_Algorithms_for_the_Multiple_Travelling.pdf)
+[23](https://arxiv.org/pdf/1803.09621.pdf)
+[24](https://en.wikipedia.org/wiki/Travelling_salesman_problem)
+[25](https://www.w3schools.com/dsa/dsa_ref_traveling_salesman.php)
+[26](https://www.csd.uoc.gr/~hy583/papers/ch11.pdf)
+[27](https://www.reddit.com/r/gis/comments/sz5j01/travelling_salesman_problem_gis_perspective/)
+[28](https://www.tutorialspoint.com/data_structures_algorithms/travelling_salesman_problem.htm)
+[29](https://business.columbia.edu/sites/default/files-efs/pubfiles/4067/federgruen_warehouse.pdf)
+[30](https://www.nature.com/articles/s41598-024-74432-2)
+[31](https://www.lancaster.ac.uk/stor-i-student-sites/libby-daniells/2020/04/21/the-travelling-salesman-problem/)
+[32](https://pdfs.semanticscholar.org/2006/3c65e5def2129923c1a33f0446fe3a6741c2.pdf)
+[33](https://www.interviewbit.com/blog/travelling-salesman-problem/)
+[34](https://www.sciencedirect.com/science/article/pii/S0377221710006612)
+[35](https://www.routific.com/blog/travelling-salesman-problem)
+[36](https://pure.au.dk/ws/files/107049890/PhD_dissertation_Samira_Mirzaei.pdf)
+[37](https://www.sciencedirect.com/topics/computer-science/traveling-salesman-problem)
+[38](https://journal.unpar.ac.id/index.php/jrsi/article/view/6371)
+[39](https://ieeexplore.ieee.org/document/9185514)
+[40](https://www.geeksforgeeks.org/dsa/travelling-salesman-problem-using-dynamic-programming/)
